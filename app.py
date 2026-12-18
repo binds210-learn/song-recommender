@@ -36,23 +36,18 @@ CONTEXT = ROOT / "context"
 
 @st.cache_resource
 def load_catalog():
-    """Load the songs, the scaler, and the K-Means model.
-
-    Streamlit runs this whole file again on every click. The cache means
-    we read the files only the first time.
-    """
     songs = pd.read_csv(CONTEXT / "gnod_songs.csv")
     scaler = joblib.load(CONTEXT / "models" / "scaler.joblib")
-    kmeans = joblib.load(CONTEXT / "models" / "kmeans_k7.joblib")
-
-    # The csv has no cluster column. Assign one with the saved model.
-    # Scale first. Tempo and loudness are much bigger than the other features,
-    # so without scaling they would decide the cluster by themselves.
+    kmeans = joblib.load(CONTEXT / "models" / "kmeans_k8.joblib")
     songs = songs.copy()
-    scaled = scaler.transform(songs[FEATURES])
-    songs["cluster"] = kmeans.predict(scaled)
-    return songs, scaler, kmeans
-
+    songs["cluster"] = kmeans.predict(scaler.transform(songs[FEATURES]))
+    hot100_path = CONTEXT / "hot100_songs.csv"
+    if hot100_path.exists():
+        hot100 = pd.read_csv(hot100_path).dropna(subset=FEATURES)
+        hot100["cluster"] = kmeans.predict(scaler.transform(hot100[FEATURES]))
+    else:
+        hot100 = pd.DataFrame()
+    return songs, hot100, scaler, kmeans
 
 def search_deezer(query):
     """Ask Deezer for songs that match the text.
@@ -161,27 +156,16 @@ def songs_with_features(query):
     return ready, ""
 
 
-def recommend(chosen, songs, scaler, kmeans):
-    """Put the chosen song in a cluster and pick songs from that cluster."""
-    # One row, with the columns in the same order as when the model was trained.
-    row = pd.DataFrame([chosen["features"]])
-    row = row[FEATURES]
-
-    scaled = scaler.transform(row)
-    cluster = int(kmeans.predict(scaled)[0])
-
-    same_cluster = songs[songs["cluster"] == cluster]
-    # Don't recommend the song the user just picked, if it is already in the catalog.
+def recommend(chosen, catalog, scaler, kmeans):
+    row = pd.DataFrame([chosen["features"]])[FEATURES]
+    cluster = int(kmeans.predict(scaler.transform(row))[0])
+    same_cluster = catalog[catalog["cluster"] == cluster]
     same_cluster = same_cluster[same_cluster["id"] != chosen["spotify_id"]]
-
     n = min(N_RECOMMENDATIONS, len(same_cluster))
     if n == 0:
-        picks = same_cluster
-    else:
-        # No fixed seed: each click can return a different three songs.
-        picks = same_cluster.sample(n)
-
-    return picks
+        return same_cluster
+    return same_cluster.sample(n)
+    
 
 
 def show_player(spotify_id):
@@ -196,9 +180,9 @@ def show_player(spotify_id):
 
 st.set_page_config(page_title="Song recommender", page_icon="🎵")
 st.title("🎵 Song recommender")
-st.caption("K-Means, k = 7")
+st.caption("K-Means, k = 8")
 
-songs, scaler, kmeans = load_catalog()
+songs, hot100, scaler, kmeans = load_catalog()
 
 # session_state keeps values after Streamlit reruns the script.
 # Without it, the dropdown and the players would disappear on the next click.
@@ -242,9 +226,16 @@ if matches:
     choice = st.selectbox("Pick a song", labels, key="song_choice")
     chosen = matches[labels.index(choice)]
 
+    popular = st.toggle("Only popular songs (Billboard Hot 100)", disabled=hot100.empty)
+    
     if st.button("Recommend"):
-        picks = recommend(chosen, songs, scaler, kmeans)
-        # Plain dicts, so the same three songs stay on screen after a rerun.
+        if popular:
+            picks = recommend(chosen, hot100, scaler, kmeans)
+            if picks.empty:
+                st.warning("No Hot 100 song in this cluster, so here are songs from the full catalogue.")
+                picks = recommend(chosen, songs, scaler, kmeans)
+        else:
+            picks = recommend(chosen, songs, scaler, kmeans)
         st.session_state.recommendations = picks[["song", "artist", "id"]].to_dict("records")
 
 recommendations = st.session_state.recommendations
